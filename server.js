@@ -16,6 +16,8 @@ const path = require('path');
 const crypto = require('crypto');
 const Sim = require('./public/sim.js');
 const Discover = require('./discover.js');
+const Advisor = require('./public/advisor.js');
+const { History } = require('./history.js');
 const pkg = require('./package.json');
 
 // ---------- config (saved from the web page) ----------
@@ -116,6 +118,7 @@ class Receiver {
       });
     }
     this.antAt = {}; this.badSample = false;
+    this.acc = {};                                   // loudest peak and average level since the last history tick, per channel
     this.sock = null; this.connected = false; this.everConnected = false; this.dead = false;
     this.lastData = 0; this.buf = ''; this.backoff = 1000;
     this.connect();
@@ -208,6 +211,8 @@ class Receiver {
       }
       c.peak = (toInt(tok[2]) ?? 0) - 120;
       c.rms = (toInt(tok[3]) ?? 0) - 120;
+      const a = this.acc[c.ch] || (this.acc[c.ch] = { n: 0, pk: -120, rmsS: 0 });
+      a.n++; a.rmsS += c.rms; if (c.peak > a.pk) a.pk = c.peak;
       const rssi = (toInt(tok[4]) ?? 0) - 120;
       if (Date.now() - (this.antAt[c.ch] || 0) > 4000) { c.rssiA = rssi; c.rssiB = rssi; }   // no per-antenna reading lately
       return;
@@ -321,12 +326,123 @@ if (DEMO) {
   if (!receivers.length) console.log('No receivers yet. Open the dashboard and use Settings > Receivers to search for them.');
 }
 
+// ---------- history, events and health ----------
+const monitorCfg = () => Advisor.clean(cfg.monitor).th || Advisor.clean({}).th;
+const history = new History(DEMO ? null : path.join(path.dirname(path.resolve(cfgPath)), 'history'), { days: monitorCfg().retentionDays });
+if (DEMO) {                                              // a week of made-up history so the charts have something to show
+  const now = Date.now(), upto = Math.floor(now / 60000) * 60000 - 60000;
+  sim.snapshot().receivers.forEach((rx) => rx.channels.forEach((c) => { const key = rx.id + ':' + c.ch; history.seed(key, sim.buckets(key, now - 7 * 86400000, upto)); }));
+  sim.events(now - 7 * 86400000, now).forEach((e) => history.events.push(e));
+}
+
+const evState = new Map(), rxState = new Map();
+const fg = (g) => (g > 0 ? '+' : '') + g + ' dB';
+
+function detectEvents(key, rx, c, online, linked, pk, now, th, rs) {
+  let s = evState.get(key);
+  const label = (c.name || ('Ch ' + c.ch));
+  if (!s) { s = { tx: linked, gain: c.gain, gainFrom: null, gainAt: 0, out: c.out, name: c.name, freq: c.freq, weakSince: 0, weakFlag: false, clipAt: 0, battFlag: false }; evState.set(key, s); }
+  if (!online || now < rs.warmUntil) {                   // just (re)connected: take what the receiver reports as the starting point
+    s.tx = linked; s.gain = c.gain; s.gainFrom = null; s.out = c.out; s.name = c.name; s.freq = c.freq;
+    return;
+  }
+  if (linked !== s.tx) {
+    history.event(key, 'info', label + ': ' + (linked ? 'transmitter linked' + (c.txModel ? ' (' + c.txModel + ')' : '') : 'transmitter lost'), now);
+    s.tx = linked; s.weakSince = 0; s.weakFlag = false; s.battFlag = false;
+  }
+  if (c.gain !== s.gain) { if (s.gainFrom == null) s.gainFrom = s.gain; s.gain = c.gain; s.gainAt = now; }
+  if (s.gainFrom != null && now - s.gainAt >= 3000) {
+    if (s.gainFrom !== s.gain) history.event(key, 'info', label + ': gain ' + fg(s.gainFrom) + ' to ' + fg(s.gain), now);
+    s.gainFrom = null;
+  }
+  if (c.out && c.out !== s.out) { history.event(key, 'info', label + ': output level ' + String(s.out).toLowerCase() + ' to ' + c.out.toLowerCase(), now); s.out = c.out; }
+  if (c.name !== s.name) { history.event(key, 'info', 'Name changed: ' + s.name + ' to ' + c.name, now); s.name = c.name; }
+  if (c.freq !== s.freq) { history.event(key, 'info', label + ': frequency ' + (s.freq ? s.freq.toFixed(3) : '?') + ' to ' + (c.freq ? c.freq.toFixed(3) : '?') + ' MHz', now); s.freq = c.freq; }
+  if (!linked) return;
+  if (pk >= Advisor.CLIP_DBFS && now - s.clipAt > 30000) { s.clipAt = now; history.event(key, 'warn', label + ': clipping (peak ' + pk + ' dBFS)', now); }
+  const best = Math.max(c.rssiA, c.rssiB);
+  if (best < th.weakRf) {
+    if (!s.weakSince) s.weakSince = now;
+    else if (now - s.weakSince >= 10000 && !s.weakFlag) { s.weakFlag = true; history.event(key, 'warn', label + ': weak signal (' + best + ' dBm for 10 s)', now); }
+  } else if (best >= th.weakRf + 3) { s.weakSince = 0; s.weakFlag = false; }
+  if (c.battBars != null) {
+    const low = c.battBars <= 1 || (c.battMins != null && c.battMins < th.battMins);
+    if (low && !s.battFlag) { s.battFlag = true; history.event(key, c.battBars === 0 ? 'bad' : 'warn', label + ': battery low (' + c.battBars + ' bar' + (c.battBars === 1 ? '' : 's') + (c.battMins != null ? ', ' + c.battMins + ' min left' : '') + ')', now); }
+    else if (!low) s.battFlag = false;
+  }
+}
+
+function allReceivers() { return DEMO ? sim.snapshot().receivers : receivers.map((r) => r.snapshot()); }
+
+function sampleTick() {                                  // once a second: feed the history and watch for events
+  const now = Date.now(), th = monitorCfg();
+  allReceivers().forEach((rx) => {
+    const real = DEMO ? null : receivers.find((r) => r.id === rx.id);
+    const online = rx.status === 'ok';
+    let rs = rxState.get(rx.id); if (!rs) { rs = { seen: false, down: false, warmUntil: 0 }; rxState.set(rx.id, rs); }
+    if (online) {
+      if (rs.down) { history.event(rx.id, 'info', rx.name + ' is back online', now); rs.down = false; }
+      rs.seen = true; if (!rs.warmUntil) rs.warmUntil = now + 6000;
+    } else {
+      rs.warmUntil = 0;
+      if (rs.seen && !rs.down && rx.status !== 'connecting') { rs.down = true; history.event(rx.id, 'bad', rx.name + ' went offline', now); }
+    }
+    rx.channels.forEach((c) => {
+      const key = rx.id + ':' + c.ch, linked = online && !!c.tx;
+      let pk = c.peak, rms = c.rms;
+      const acc = real && real.acc[c.ch];
+      if (acc) { if (acc.n) { pk = acc.pk; rms = Math.round(acc.rmsS / acc.n); } acc.n = 0; acc.pk = -120; acc.rmsS = 0; }
+      history.add(key, { tx: linked, pk, rms, a: c.rssiA, b: c.rssiB, g: c.gain, bm: c.battMins, bb: c.battBars }, now);
+      detectEvents(key, rx, c, online, linked, pk, now, th, rs);
+    });
+  });
+}
+setInterval(sampleTick, 1000);
+setInterval(() => history.flush(), 30000);
+history.prune();
+setInterval(() => history.prune(), 6 * 3600 * 1000).unref();
+function shutdownHistory() { try { history.open.forEach((o, k) => history.close(k, o)); history.open.clear(); history.flush(); } catch (e) { /* nothing to do */ } }
+
+let healthCache = { at: 0, v: null };
+function healthNow() {
+  const now = Date.now();
+  if (healthCache.v && now - healthCache.at < 2000) return healthCache.v;
+  const rxs = allReceivers(), channels = [], labels = {};
+  rxs.forEach((rx) => rx.channels.forEach((c) => {
+    const key = rx.id + ':' + c.ch;
+    labels[key] = { rx: rx.name, name: c.name, ch: c.ch };
+    channels.push({ key, rxName: rx.name, online: rx.status === 'ok', ch: c.ch, name: c.name, freq: c.freq, gain: c.gain, out: c.out, tx: c.tx, txModel: c.txModel,
+      battBars: c.battBars, battMins: c.battMins, rssiA: c.rssiA, rssiB: c.rssiB, stats: Advisor.summarize(history.get(key, now - 15 * 60000, now)) });
+  }));
+  const v = Advisor.analyze({ th: monitorCfg(), windowLabel: 'the last 15 minutes', presets: DEMO ? [] : (cfg.presets || []),
+    receivers: rxs.map((r) => ({ id: r.id, name: r.name, online: r.status === 'ok', lock: r.lock })), channels });
+  v.labels = labels; v.at = now;
+  healthCache = { at: now, v };
+  return v;
+}
+
+const RANGES = { '1h': 3600000, '6h': 6 * 3600000, '24h': 86400000, '7d': 7 * 86400000, '14d': 14 * 86400000, '30d': 30 * 86400000, '60d': 60 * 86400000 };
+
+function historyQuery(q) {
+  const span = RANGES[q.range] || RANGES['1h'], now = Date.now(), from = now - span;
+  const one = (key) => { const raw = history.get(key, from, now); const d = Advisor.downsample(raw, 240, from, now); return { points: d.points, step: d.step, summary: Advisor.summarize(raw) }; };
+  if (q.key === 'all') {
+    const channels = {};
+    allReceivers().forEach((rx) => rx.channels.forEach((c) => { const key = rx.id + ':' + c.ch; channels[key] = one(key); }));
+    return { from, to: now, channels };
+  }
+  return Object.assign({ from, to: now }, one(String(q.key || '')));
+}
+
 function snapshot() {
   const base = DEMO ? sim.snapshot() : { demo: false, receivers: receivers.map((r) => r.snapshot()) };
   base.version = pkg.version;
   base.inDocker = IN_DOCKER;
   base.update = { latest: upd.latest, available: !!upd.latest && newer(upd.latest, pkg.version), checkedAt: upd.checkedAt, failed: upd.failed, enabled: UPDATE_CHECK && !DEMO, image: IMAGE + ':' + upd.latest };
   base.presets = DEMO ? [] : (cfg.presets || []).map((p) => Object.assign({}, p));
+  base.monitor = monitorCfg();
+  base.plan = DEMO ? null : (cfg.plan || null);
+  base.historyKept = DEMO ? false : history.persist;
   base.canControl = !cfg.readOnly;
   base.readOnly = !!cfg.readOnly;
   base.pinRequired = pinSet();
@@ -583,6 +699,15 @@ function changePresets(body) {
     if (ph.ok) { reconcile(); gcPhotos(); }
     return { ok: true };
   }
+  if (action === 'restore') {                            // put gain and output level back to what the preset says (frequency and name stay)
+    if (cfg.readOnly) return { ok: false, status: 403, error: 'Dashboard is read-only' };
+    const p = (cfg.presets || []).find((x) => x.id === body.id);
+    const rx = receivers.find((r) => r.id === body.receiver);
+    if (!p) return { ok: false, error: 'Unknown preset' };
+    if (!rx || !rx.chan(Number(body.channel))) return { ok: false, error: 'Unknown channel' };
+    for (const [a, v] of [['gain', p.gain], ['output', p.output]]) { const r = rx.command(Number(body.channel), a, v); if (!r.ok) return r; }
+    return { ok: true };
+  }
   return { ok: false, error: 'Unknown action' };
 }
 
@@ -592,7 +717,14 @@ function changeSettings(body) {
     const p = String(body.newPin);
     if (p.length < 4 || p.length > 64) return { ok: false, error: 'A PIN needs at least 4 characters' };
   }
+  let monitorNext = null;
+  if (body.monitor !== undefined) {
+    const v = Advisor.clean(Object.assign({}, monitorCfg(), body.monitor));
+    if (v.error) return { ok: false, error: v.error };
+    monitorNext = v.th;
+  }
   const r = changeConfig((c) => {
+    if (monitorNext) c.monitor = monitorNext;
     if (body.readOnly !== undefined) c.readOnly = !!body.readOnly;
     if (body.newPin !== undefined) {
       delete c.controlPin; delete c.controlPinHash;
@@ -601,7 +733,25 @@ function changeSettings(body) {
     return null;
   });
   if (r.ok && body.newPin !== undefined) verified.clear();
+  if (r.ok && monitorNext) { history.days = monitorNext.retentionDays; history.prune(); healthCache = { at: 0, v: null }; }
   return r;
+}
+
+// ---------- frequency planner: the band limits and blocked ranges you enter ----------
+function changePlan(body) {
+  body = body || {};
+  const lo = Number(body.lo), hi = Number(body.hi), raster = Number(body.raster === undefined ? 25 : body.raster);
+  if (!(lo >= 470 && lo <= 960) || !(hi >= 470 && hi <= 960)) return { ok: false, error: 'The band limits must be between 470 and 960 MHz' };
+  if (hi - lo < 1) return { ok: false, error: 'The band needs to be at least 1 MHz wide' };
+  if (!Number.isInteger(raster) || raster < 5 || raster > 250) return { ok: false, error: 'The step is a whole number of kHz from 5 to 250' };
+  const blocked = [];
+  for (const b of (Array.isArray(body.blocked) ? body.blocked : [])) {
+    const a = Number(b.lo), z = Number(b.hi);
+    if (!isFinite(a) || !isFinite(z) || a < 400 || z > 1000 || z < a) return { ok: false, error: 'Each blocked range needs a low and a high frequency in MHz, low first' };
+    blocked.push({ lo: Math.round(a * 1000) / 1000, hi: Math.round(z * 1000) / 1000 });
+  }
+  if (blocked.length > 60) return { ok: false, error: 'That is too many blocked ranges (60 at most)' };
+  return changeConfig((c) => { c.plan = { lo: Math.round(lo * 1000) / 1000, hi: Math.round(hi * 1000) / 1000, raster, blocked }; return null; });
 }
 
 // ---------- is there a newer version? (reads the version number from GitHub; changes nothing) ----------
@@ -663,7 +813,9 @@ const PUBLIC = path.join(__dirname, 'public');
 const FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/index.html': ['index.html', 'text/html; charset=utf-8'],
-  '/sim.js': ['sim.js', 'text/javascript; charset=utf-8']
+  '/sim.js': ['sim.js', 'text/javascript; charset=utf-8'],
+  '/advisor.js': ['advisor.js', 'text/javascript; charset=utf-8'],
+  '/charts.js': ['charts.js', 'text/javascript; charset=utf-8']
 };
 const clients = new Set();
 
@@ -688,6 +840,21 @@ function postJson(req, res, fn, { needPin = true, limit = 4096 } = {}) {
       json(res, r.ok ? 200 : (r.status || 400), { ok: r.ok, error: r.error, id: r.id });
     }).catch((e) => json(res, 500, { ok: false, error: 'Something went wrong: ' + e.message }));
   });
+}
+
+function sendReport(req, res) {
+  const q = Object.fromEntries(new URL(req.url, 'http://x').searchParams);
+  const Report = require('./report.js');
+  const span = RANGES[q.range] || RANGES['24h'], now = Date.now();
+  const rxs = allReceivers();
+  const out = Report.build({
+    format: q.format === 'csv' ? 'csv' : 'html', from: now - span, to: now, rangeKey: RANGES[q.range] ? q.range : '24h', version: pkg.version,
+    receivers: rxs, history, th: monitorCfg(), presets: DEMO ? [] : (cfg.presets || []), demo: DEMO
+  });
+  const stamp = new Date(now).toISOString().slice(0, 10);
+  const headers = { 'content-type': out.type, 'cache-control': 'no-store' };
+  if (q.download === '1') headers['content-disposition'] = 'attachment; filename="livemic-' + (q.format === 'csv' ? 'data-' : 'report-') + stamp + (q.format === 'csv' ? '.csv"' : '.html"');
+  res.writeHead(200, headers); res.end(out.body);
 }
 
 const demoMsg = { ok: false, error: 'Demo mode: these receivers are simulated. Start LiveMic without --demo to set up real ones.' };
@@ -727,6 +894,14 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && url === '/api/history') return json(res, 200, historyQuery(Object.fromEntries(new URL(req.url, 'http://x').searchParams)));
+  if (req.method === 'GET' && url === '/api/health') return json(res, 200, healthNow());
+  if (req.method === 'GET' && url === '/api/events-log') {
+    const q = Object.fromEntries(new URL(req.url, 'http://x').searchParams), now = Date.now();
+    return json(res, 200, { events: history.listEvents({ from: now - (RANGES[q.range] || RANGES['24h']), limit: Math.min(1000, Number(q.limit) || 300) }) });
+  }
+  if (req.method === 'GET' && url === '/api/report') return sendReport(req, res);
+
   if (req.method === 'GET' && url === '/api/discover') {
     const ranges = Discover.suggestRanges({ clientIp: req.socket.remoteAddress, includeInterfaces: !IN_DOCKER });
     return json(res, 200, Object.assign({}, scanState, { ranges }));
@@ -737,6 +912,17 @@ const server = http.createServer((req, res) => {
   if (req.method === 'POST' && url === '/api/update-check') return postJson(req, res, () => (UPDATE_CHECK && !DEMO) ? checkUpdate().then((ok) => ({ ok, error: ok ? undefined : 'Could not reach GitHub to check. Is this machine online?' })) : { ok: false, error: 'Update checks are turned off' }, { needPin: false });
   if (req.method === 'POST' && url === '/api/presets') return postJson(req, res, (b) => DEMO ? demoMsg : changePresets(b));
   if (req.method === 'POST' && url === '/api/photo') return postJson(req, res, (b) => DEMO ? demoMsg : setPhoto(b), { limit: 400000 });
+  if (req.method === 'POST' && url === '/api/plan') return postJson(req, res, (b) => DEMO ? demoMsg : changePlan(b), { limit: 16000 });
+  if (req.method === 'POST' && url === '/api/history') return postJson(req, res, (b) => {
+    if (DEMO) return demoMsg;
+    if (b.action === 'note') {
+      const text = String(b.text || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 160);
+      if (!text) return { ok: false, error: 'Write the note first' };
+      history.event('', 'note', text); return { ok: true };
+    }
+    if (b.action === 'clear') { history.clear(); healthCache = { at: 0, v: null }; return { ok: true }; }
+    return { ok: false, error: 'Unknown action' };
+  });
   if (req.method === 'POST' && url === '/api/settings') return postJson(req, res, (b) => DEMO ? demoMsg : changeSettings(b));
   if (req.method === 'POST' && url === '/api/discover') {
     return postJson(req, res, (b) => {
@@ -756,7 +942,7 @@ setInterval(() => {
 }, METER_MS);
 
 // let `docker stop` / Ctrl-C end the process right away
-['SIGTERM', 'SIGINT'].forEach((sig) => process.on(sig, () => process.exit(0)));
+['SIGTERM', 'SIGINT'].forEach((sig) => process.on(sig, () => { shutdownHistory(); process.exit(0); }));
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`LiveMic v${pkg.version} on http://localhost:${PORT}`);

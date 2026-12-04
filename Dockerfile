@@ -6,7 +6,7 @@ ENV NODE_ENV=production \
     PORT=8080
 
 WORKDIR /app
-COPY package.json server.js discover.js ./
+COPY package.json server.js discover.js history.js report.js ./
 COPY public ./public
 
 # settings are saved from the web page into /data (a volume, so they survive updates)

@@ -2,7 +2,7 @@
 
 Web dashboard for monitoring and controlling Shure SLX-D receivers (SLXD4 and SLXD4D) from any browser on your network. Part of the Live series.
 
-Version 0.6.4
+Version 0.7.0
 
 ## The mixer
 
@@ -16,6 +16,18 @@ Everything you rarely touch lives in Settings (gear icon, top right; it turns in
 - **Settings**: theme (Auto / Dark / Light), show or hide idle channels, gain check range, alert thresholds, control and PIN status, version
 
 Display, gain check and alert settings are saved per device (in the browser). Names, output level and frequency are written to the receiver. Photos and presets are saved on the LiveMic server, so every device sees the same ones.
+
+## Monitor (chart button, top right)
+
+- **Health** checks every channel against the last 15 minutes and says what to fix: gain too hot or too low (with a one-tap "Set gain to ..." fix), clipping, weak or dipping signal, antenna imbalance, low battery, an output level different from what you expect, a channel that has drifted from its saved preset (one-tap restore), frequencies too close or on an intermodulation product, and unlocked front panels.
+- **Trends** draws signal strength, audio peaks and battery over 1 hour to 14 days, for one channel or all of them.
+- **Events** logs links, drop-outs, clipping, weak signal, low battery and changes to gain, name, output and frequency. You can add notes ("Sunday service start").
+- **Planner** suggests clear frequencies. Shure's published SLX-D command set has no scan command, so LiveMic cannot run a scan: scan in the receiver or Wireless Workbench, enter the band limits and the blocked ranges, and LiveMic suggests frequencies away from those and from intermodulation of your other channels.
+- **Report** opens a printable page (save it as a PDF from the browser) or downloads a CSV.
+
+History is kept per minute in the data folder (`history/`) for 14 days by default.
+
+The numbers: Shure gives no dB target for gain (keep the audio indicator in its optimal range, lower the gain if the sound distorts), no dBm limits for signal strength, and SLX-D transmitters have no gain command, so the receiver gain is the one LiveMic can change. The optimal peak range, weak-signal level, antenna imbalance and signal spread limits are LiveMic defaults you can change in Settings. Shure's RF guidance is to keep a frequency about 250 kHz or more from intermodulation products, which is the default spacing.
 
 ## Update notice
 

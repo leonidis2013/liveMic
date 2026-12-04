@@ -73,7 +73,7 @@
     var receivers = [
       { id: 'rx1', name: 'Stage Left', host: 'demo-1', model: 'SLXD4D', fw: '2.1.4', lock: 'OFF', channels: [
         mkChannel(1, 'Pastor', { freq: 606.025, group: '01,03', battMins: 312, _base: -24, _rfA: -52, _rfB: -61 }),
-        mkChannel(2, 'Vocal 1', { freq: 610.450, group: '01,05', battMins: 245, _base: -27, _rfA: -57, _rfB: -55 })
+        mkChannel(2, 'Vocal 1', { freq: 610.450, group: '01,05', battMins: 245, _base: -27, _rfA: -57, _rfB: -55, _hot: 13 })
       ] },
       { id: 'rx2', name: 'Stage Right', host: 'demo-2', model: 'SLXD4D', fw: '2.1.4', lock: 'OFF', channels: [
         mkChannel(1, 'Vocal 2', { freq: 614.275, group: '01,07', battMins: 28, _base: -25, _rfA: -66, _rfB: -60 }),
@@ -101,7 +101,7 @@
           var rms, peak;
           if (c._speak) {
             rms = clamp(c._base + (c.gain - 12) + (Math.random() * 10 - 5) - 6, -70, -3);
-            peak = Math.min(0, rms + 6 + Math.random() * 5);
+            peak = Math.min(0, rms + 6 + Math.random() * 5 + (c._hot || 0));
           } else {
             rms = -78 + Math.random() * 6; peak = rms + 4;
           }
@@ -155,7 +155,50 @@
       return { ok: true };
     }
 
-    return { tick: tick, snapshot: snapshot, command: command };
+
+    // ----- made-up history, for the preview and demo mode -----
+    function rnd(m, s) { var x = Math.sin(m * 12.9898 + s * 78.233) * 43758.5453; return x - Math.floor(x); }
+    function findCh(key) {
+      var p = String(key).split(':'), rx = receivers.filter(function (r) { return r.id === p[0]; })[0];
+      return rx ? rx.channels.filter(function (c) { return c.ch === Number(p[1]); })[0] : null;
+    }
+    function buckets(key, from, to) {
+      var c = findCh(key), out = [];
+      if (!c || !c._active) return out;
+      var salt = key.length + key.charCodeAt(key.length - 1), curMin = Math.floor(Date.now() / 60000);
+      for (var t = Math.ceil(from / 60000) * 60000; t <= to; t += 60000) {
+        var m = Math.floor(t / 60000);
+        if (m % 180 < 8) continue;                                           // a gap now and then: transmitter off
+        var talk = (m * 7 + salt) % 10 < 7;
+        var ra0 = Math.max(c._rfA, c._rfB), wob = Math.sin(m * 0.05 + c._ph) * 3 + (rnd(m, salt) - 0.5) * 2;
+        var pk = clamp(c._base + 12 + (c.gain - 12) + (c._hot || 0) * 0.5 + Math.sin(m * 0.11 + c._ph) * 3 + (rnd(m, salt + 1) - 0.5) * 4, -70, 0);
+        var clip = pk >= -2 ? Math.round((pk + 2) * 2 + 1) : 0;
+        var dip = (m % 61 === 0) ? -14 : 0;
+        out.push({
+          t: t, m: 1, n: 59, act: talk ? 30 + Math.round(rnd(m, 5) * 25) : 0, pk: Math.round(talk ? Math.min(0, pk) : -62 + rnd(m, 3) * 8),
+          rms: Math.round((talk ? pk - 12 : -75) * 10) / 10, ra: Math.round((ra0 + wob + dip / 3) * 10) / 10, rmin: Math.round(ra0 + wob - 4 + dip),
+          rmax: Math.round(ra0 + wob + 3), a: Math.round((c._rfA + wob) * 10) / 10, b: Math.round((c._rfB + wob * 0.8) * 10) / 10, g: c.gain,
+          bm: Math.max(0, Math.round(c.battMins + (curMin - m))), bb: batteryBarsFromMins(c.battMins + (curMin - m)), clip: talk ? clip : 0
+        });
+      }
+      return out;
+    }
+    function events(from, to) {
+      var now = Date.now(), list = [];
+      receivers.forEach(function (rx) {
+        rx.channels.forEach(function (c) {
+          if (!c._active) return;
+          var k = rx.id + ':' + c.ch;
+          list.push({ t: now - 5.5 * 3600000, k: k, lv: 'info', tx: 'Transmitter linked (SLXD2)' });
+          if (c._hot) list.push({ t: now - 2.1 * 3600000, k: k, lv: 'warn', tx: 'Clipping: peak -1 dBFS' });
+          if (c.battMins < 60) list.push({ t: now - 0.4 * 3600000, k: k, lv: 'warn', tx: 'Battery low (1 bar, ' + Math.round(c.battMins) + ' min left)' });
+          if (c._rfA < -80 && c._rfB < -80) list.push({ t: now - 3.2 * 3600000, k: k, lv: 'warn', tx: 'Weak RF: ' + Math.max(c._rfA, c._rfB) + ' dBm for 10 s' });
+        });
+      });
+      return list.filter(function (e) { return e.t >= from && e.t <= to; }).sort(function (a, b) { return a.t - b.t; });
+    }
+
+    return { tick: tick, snapshot: snapshot, command: command, buckets: buckets, events: events };
   }
 
   return { create: create, normalize: normalize, GAIN_MIN: GAIN_MIN, GAIN_MAX: GAIN_MAX };
