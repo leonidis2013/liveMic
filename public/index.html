@@ -80,13 +80,6 @@
   .meter .clip.on { display:block; }
   .nogc .zone, .nogc .hint { display:none; }
 
-  .fader { --kh:18px; position:relative; width:46px; touch-action:none; cursor:pointer; }
-  .fader::before { content:""; position:absolute; left:50%; top:0; bottom:0; width:6px; margin-left:-3px; background:var(--inset); border-radius:3px; }
-  .fader .fill { position:absolute; left:50%; bottom:0; width:6px; margin-left:-3px; background:var(--acc); opacity:.8; border-radius:3px; height:calc(var(--kh) / 2 + (100% - var(--kh)) * var(--f)); }
-  .fader .knob { position:absolute; left:3px; right:3px; height:var(--kh); top:calc((100% - var(--kh)) * (1 - var(--f))); background:var(--knob); border-radius:5px; border:1px solid var(--faint); box-shadow:0 1px 3px var(--shadow); }
-  .fader .zero { position:absolute; left:0; right:0; height:1px; background:color-mix(in srgb, var(--fg) 30%, transparent); bottom:calc(var(--kh) / 2 + (100% - var(--kh)) * var(--z)); }
-  .fader:focus-visible { outline:2px solid var(--acc); outline-offset:2px; border-radius:6px; }
-  .fader.off { opacity:.5; cursor:default; }
 
   .lvl { text-align:center; font-size:12px; color:var(--dim); font-variant-numeric:tabular-nums; margin-top:-2px; }
   .gr { display:grid; grid-template-columns:36px 1fr 36px; align-items:center; gap:4px; }
@@ -175,8 +168,6 @@
     .strips { gap:10px; }
     .strip { width:calc((100vw - 30px) / 2); flex-basis:calc((100vw - 30px) / 2); padding:8px; gap:7px; }
     .mf { height:180px; gap:6px; }
-    .fader { --kh:24px; width:36px; }
-    .fader .knob { left:1px; right:1px; }
     .setup { flex-direction:column; align-items:stretch; gap:10px; }
     .side { flex-direction:row; width:100%; flex:none; overflow-x:auto; position:static; scrollbar-width:none; gap:6px; }
     .side::-webkit-scrollbar { display:none; }
@@ -461,34 +452,6 @@
   }
   if (mq && mq.addEventListener) mq.addEventListener('change', function () { if (themePref === 'auto') applyTheme(); });
 
-  // ---------- fader (drawn like LivePi's) ----------
-  function makeFader(onInput) {
-    var el = mk('div', 'fader', '<div class="fill"></div><div class="zero"></div><div class="knob"></div>');
-    var knob = $('.knob', el), val = 0, drag = false;
-    el.setAttribute('role', 'slider'); el.tabIndex = 0; el.setAttribute('aria-label', 'Gain');
-    el.setAttribute('aria-valuemin', GMIN); el.setAttribute('aria-valuemax', GMAX);
-    el.style.setProperty('--z', (0 - GMIN) / (GMAX - GMIN));
-    function paint() {
-      el.style.setProperty('--f', (val - GMIN) / (GMAX - GMIN));
-      el.setAttribute('aria-valuenow', val); el.setAttribute('aria-valuetext', fmtGain(val));
-    }
-    function fromY(y) {
-      var r = el.getBoundingClientRect(), kh = knob.offsetHeight || 18;
-      var f = 1 - (y - r.top - kh / 2) / Math.max(1, r.height - kh);
-      return clamp(Math.round(GMIN + f * (GMAX - GMIN)), GMIN, GMAX);
-    }
-    function user(v) { if (v !== val) { val = v; paint(); onInput(v); } }
-    el.addEventListener('pointerdown', function (e) { if (el.classList.contains('off')) return; drag = true; el.setPointerCapture(e.pointerId); user(fromY(e.clientY)); e.preventDefault(); });
-    el.addEventListener('pointermove', function (e) { if (drag) user(fromY(e.clientY)); });
-    el.addEventListener('pointerup', function () { drag = false; });
-    el.addEventListener('pointercancel', function () { drag = false; });
-    el.addEventListener('keydown', function (e) {
-      var d = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1, PageUp: 5, PageDown: -5 }[e.key];
-      if (d) { user(clamp(val + d, GMIN, GMAX)); e.preventDefault(); }
-    });
-    return { el: el, set: function (v) { val = v; paint(); }, get: function () { return val; } };
-  }
-
   // ---------- strips (the mixer view) ----------
   function buildStrip(rx, c) {
     var el = mk('article', 'strip');
@@ -511,14 +474,23 @@
       k.holdUntil = Date.now() + 900; k.gv.textContent = fmtGain(v); k.pkHist = [];
       clearTimeout(gTimer); gTimer = setTimeout(function () { send(k.rx, k.ch, 'gain', v); }, 150);
     }
-    k.fader = makeFader(gainChanged);
-    $('.mf', el).appendChild(k.fader.el);
-    k.setGain = function (v) { v = clamp(v, GMIN, GMAX); k.fader.set(v); gainChanged(v); };
-    $('.gdn', el).onclick = function () { k.setGain(k.fader.get() - 1); };
-    $('.gup', el).onclick = function () { k.setGain(k.fader.get() + 1); };
+    k.gain = 0;
+    k.setGain = function (v) { v = clamp(v, GMIN, GMAX); if (v === k.gain) return; k.gain = v; gainChanged(v); };
+    function stepper(btn, d) {                          // tap for 1 dB, hold to keep going
+      var wait, rep;
+      function stop() { clearTimeout(wait); clearInterval(rep); }
+      btn.addEventListener('pointerdown', function () {
+        if (btn.disabled) return;
+        k.setGain(k.gain + d);
+        wait = setTimeout(function () { rep = setInterval(function () { k.setGain(k.gain + d); }, 80); }, 450);
+      });
+      ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (ev) { btn.addEventListener(ev, stop); });
+      btn.addEventListener('click', function (e) { if (e.detail === 0 && !btn.disabled) k.setGain(k.gain + d); });   // keyboard
+    }
+    stepper($('.gdn', el), -1); stepper($('.gup', el), 1);
     k.hint.addEventListener('click', function (e) {
       var t = e.target.closest('.apply');
-      if (t) k.setGain(k.fader.get() + (+t.dataset.delta));
+      if (t) k.setGain(k.gain + (+t.dataset.delta));
     });
     paintZone(k);
     return k;
@@ -624,8 +596,7 @@
         k.bv.textContent = c.tx ? fmtMins(c.battMins) : '—';
 
         // gain (don't fight the user's finger)
-        if (now > k.holdUntil) { k.fader.set(c.gain); k.gv.textContent = fmtGain(c.gain); }
-        k.fader.el.classList.toggle('off', !s.canControl);
+        if (now > k.holdUntil) { k.gain = c.gain; k.gv.textContent = fmtGain(c.gain); }
         $('.gdn', k.el).disabled = $('.gup', k.el).disabled = !s.canControl;
       });
     });
@@ -1529,7 +1500,7 @@
   function startPreview() {
     mode = 'preview';
     sim = SlxSim.create();
-    function frame() { sim.tick(0.25); var s = sim.snapshot(); s.demo = 'preview'; s.canControl = true; s.pinRequired = false; s.version = '0.7.0'; render(s); }
+    function frame() { sim.tick(0.25); var s = sim.snapshot(); s.demo = 'preview'; s.canControl = true; s.pinRequired = false; s.version = '0.7.1'; render(s); }
     frame(); setInterval(frame, 250);
   }
 

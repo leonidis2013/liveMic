@@ -2,11 +2,11 @@
 
 Web dashboard for monitoring and controlling Shure SLX-D receivers (SLXD4 and SLXD4D) from any browser on your network. Part of the Live series.
 
-Version 0.7.0
+Version 0.7.1
 
 ## The mixer
 
-Each channel is a vertical strip: level meter and gain fader side by side, a gain readout with -/+ buttons, a Low / Hot / Clipping hint, and one RF bar and battery gauge. Alerts (low battery, weak RF, clipping, receiver offline) appear as small pills at the top, and only when there is something to say.
+Each channel is a vertical strip: a level meter, a gain readout with -/+ buttons (hold to keep stepping), a Low / Hot / Clipping hint, and one RF bar and battery gauge. Alerts (low battery, weak RF, clipping, receiver offline) appear as small pills at the top, and only when there is something to say.
 
 Everything you rarely touch lives in Settings (gear icon, top right; it turns into **Done**), laid out like LivePi's Setup page:
 
